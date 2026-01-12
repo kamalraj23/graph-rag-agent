@@ -1,0 +1,123 @@
+version: "3.8"
+
+# Production Docker Compose for GraphRAG Agent
+# Usage: docker compose -f docker-compose.prod.yaml up -d
+
+services:
+  # Neo4j Graph Database
+  neo4j:
+    image: neo4j:5.22.0
+    container_name: graphrag-neo4j
+    ports:
+      - "${NEO4J_HTTP_PORT:-7474}:7474"
+      - "${NEO4J_BOLT_PORT:-7687}:7687"
+    environment:
+      NEO4J_AUTH: "${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-changeme123}"
+      NEO4J_PLUGINS: '["apoc", "graph-data-science"]'
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*,gds.*"
+      NEO4J_dbms_memory_heap_initial__size: "${NEO4J_HEAP_SIZE:-2G}"
+      NEO4J_dbms_memory_heap_max__size: "${NEO4J_HEAP_SIZE:-2G}"
+      NEO4J_dbms_memory_pagecache_size: "${NEO4J_PAGECACHE_SIZE:-1G}"
+      NEO4J_apoc_trigger_enabled: "true"
+      NEO4J_dbms_security_procedures_allowlist: "apoc.*,gds.*"
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - graphrag-network
+
+  # GraphRAG API Server
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: graphrag-api
+    ports:
+      - "${SERVER_PORT:-8000}:8000"
+    environment:
+      # Neo4j Connection
+      NEO4J_URI: "neo4j://neo4j:7687"
+      NEO4J_USERNAME: "${NEO4J_USERNAME:-neo4j}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-changeme123}"
+      
+      # LLM Configuration (pass through from .env)
+      OPENAI_API_KEY: "${OPENAI_API_KEY}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL}"
+      OPENAI_LLM_MODEL: "${OPENAI_LLM_MODEL:-gpt-4o}"
+      OPENAI_EMBEDDINGS_MODEL: "${OPENAI_EMBEDDINGS_MODEL:-text-embedding-3-large}"
+      
+      # Server Configuration
+      SERVER_HOST: "0.0.0.0"
+      SERVER_PORT: "8000"
+      SERVER_WORKERS: "${SERVER_WORKERS:-2}"
+      ENVIRONMENT: "production"
+      
+      # Security
+      API_SECRET_KEY: "${API_SECRET_KEY}"
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-60}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-*}"
+      
+      # Cache
+      CACHE_DIR: "/app/cache"
+      MODEL_CACHE_ROOT: "/app/cache"
+      
+      # Logging
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      LOG_FILE: "/app/logs/graphrag.log"
+    volumes:
+      - ./files:/app/files:ro
+      - ./cache:/app/cache
+      - ./logs:/app/logs
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - graphrag-network
+
+  # Streamlit Frontend
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: graphrag-frontend
+    ports:
+      - "${FRONTEND_PORT:-8501}:8501"
+    environment:
+      FRONTEND_API_URL: "http://api:8000"
+      FRONTEND_DEFAULT_AGENT: "${FRONTEND_DEFAULT_AGENT:-naive_rag_agent}"
+      FRONTEND_DEFAULT_DEBUG: "${FRONTEND_DEFAULT_DEBUG:-false}"
+    depends_on:
+      - api
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - graphrag-network
+
+networks:
+  graphrag-network:
+    driver: bridge
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
+  neo4j_plugins:
+
